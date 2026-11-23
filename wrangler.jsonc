@@ -2,7 +2,8 @@
   "name": "flashpaper",
   "main": "src/worker.js",
   "compatibility_date": "2025-04-01",
-  "compatibility_flags": ["nodejs_compat"],
+  // deleteAll() also removes the Durable Object alarm (default from 2026-02-24)
+  "compatibility_flags": ["delete_all_deletes_alarm"],
 
   // R2 bucket for static files (Google verification, sitemap)
   "r2_buckets": [

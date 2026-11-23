@@ -8,14 +8,8 @@ export default {
     const path = url.pathname;
     const method = request.method;
 
-    const corsHeaders = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    };
-
     if (method === 'OPTIONS') {
-      return new Response(null, { headers: corsHeaders });
+      return new Response(null, { headers: CORS_HEADERS });
     }
 
     try {
@@ -26,158 +20,87 @@ export default {
       if (method === 'POST' && path === '/api/note') {
         const body = await readJson(request);
         if (!body) {
-          response = badRequest('Invalid JSON body');
+          response = jsonError('Invalid JSON body');
         } else if (!isValidCiphertext(body.ciphertext)) {
-          response = badRequest('Invalid ciphertext');
+          response = jsonError('Invalid ciphertext');
         } else {
-          const id = generateId();
-          response = await doFetch(env.NOTE_STORE, id, '/store', {
-            method: 'POST',
-            body: JSON.stringify({ id, ciphertext: body.ciphertext, ttl_seconds: body.ttl_seconds }),
-          });
-          if (response.ok) {
-            ctx.waitUntil(doFetch(env.STATS_STORE, 'global', '/record', { method: 'POST' }));
-          }
+          const id = randomHex(16);
+          response = toResponse(await env.NOTE_STORE.getByName(id).store(id, body.ciphertext, body.ttl_seconds));
+          ctx.waitUntil(recordStat(env, 'note'));
         }
 
       } else if (method === 'GET' && (match = path.match(NOTE_ROUTE))) {
-        response = await doFetch(env.NOTE_STORE, match[1], '/retrieve');
+        response = toResponse(await env.NOTE_STORE.getByName(match[1]).retrieve());
 
       // ===== CHAT API =====
       } else if (method === 'POST' && path === '/api/chat') {
         const body = await readJson(request);
         if (!body) {
-          response = badRequest('Invalid JSON body');
+          response = jsonError('Invalid JSON body');
         } else if (!isShortString(body.sessionId)) {
-          response = badRequest('Invalid session ID');
+          response = jsonError('Invalid session ID');
         } else if (body.ciphertext != null && !isValidCiphertext(body.ciphertext)) {
-          response = badRequest('Invalid ciphertext');
+          response = jsonError('Invalid ciphertext');
         } else {
-          const id = generateId();
-          response = await doFetch(env.CHAT_STORE, id, '/create', {
-            method: 'POST',
-            body: JSON.stringify({
-              id,
-              creatorToken: generateToken(),
-              recipientToken: generateToken(),
-              creatorSessionId: body.sessionId,
-              ttl_seconds: body.ttl_seconds,
-              initialMessage: body.ciphertext
-            }),
-          });
-          if (response.ok) {
-            ctx.waitUntil(doFetch(env.STATS_STORE, 'global', '/record-chat', { method: 'POST' }));
-          }
+          const id = randomHex(16);
+          response = toResponse(await env.CHAT_STORE.getByName(id).create({
+            id,
+            creatorToken: randomHex(24),
+            recipientToken: randomHex(24),
+            creatorSessionId: body.sessionId,
+            ttlSeconds: body.ttl_seconds,
+            initialMessage: body.ciphertext,
+          }));
+          ctx.waitUntil(recordStat(env, 'chat'));
         }
 
-      } else if (method === 'GET' && (match = path.match(CHAT_ROUTE))) {
+      } else if ((method === 'GET' || method === 'DELETE') && (match = path.match(CHAT_ROUTE))) {
         const token = url.searchParams.get('token');
         const sessionId = url.searchParams.get('sessionId');
-
-        if (!token) {
-          response = Response.json({ success: false, error: 'Token required' }, { status: 401 });
-        } else if (!sessionId) {
-          response = Response.json({ success: false, error: 'Session ID required' }, { status: 401 });
-        } else {
-          response = await doFetch(env.CHAT_STORE, match[1], '/get?token=' + encodeURIComponent(token) + '&sessionId=' + encodeURIComponent(sessionId));
-        }
+        const chat = env.CHAT_STORE.getByName(match[1]);
+        response = chatAuthError(token, sessionId)
+          || toResponse(await (method === 'GET' ? chat.load(token, sessionId) : chat.destroy(token, sessionId)));
 
       } else if (method === 'POST' && (match = path.match(CHAT_MESSAGE_ROUTE))) {
         const body = await readJson(request);
-
         if (!body) {
-          response = badRequest('Invalid JSON body');
-        } else if (!isShortString(body.token)) {
-          response = Response.json({ success: false, error: 'Token required' }, { status: 401 });
-        } else if (!isShortString(body.sessionId)) {
-          response = Response.json({ success: false, error: 'Session ID required' }, { status: 401 });
+          response = jsonError('Invalid JSON body');
         } else if (!isValidCiphertext(body.ciphertext)) {
-          response = badRequest('Invalid ciphertext');
+          response = jsonError('Invalid ciphertext');
         } else {
-          response = await doFetch(env.CHAT_STORE, match[1], '/message', {
-            method: 'POST',
-            body: JSON.stringify({
-              token: body.token,
-              sessionId: body.sessionId,
-              ciphertext: body.ciphertext
-            }),
-          });
-        }
-
-      } else if (method === 'DELETE' && (match = path.match(CHAT_ROUTE))) {
-        const token = url.searchParams.get('token');
-        const sessionId = url.searchParams.get('sessionId');
-
-        if (!token) {
-          response = Response.json({ success: false, error: 'Token required' }, { status: 401 });
-        } else {
-          response = await doFetch(env.CHAT_STORE, match[1], '/destroy?token=' + encodeURIComponent(token) + '&sessionId=' + encodeURIComponent(sessionId || ''), {
-            method: 'DELETE'
-          });
+          response = chatAuthError(body.token, body.sessionId)
+            || toResponse(await env.CHAT_STORE.getByName(match[1]).send(body.token, body.sessionId, body.ciphertext));
         }
 
       // ===== STATS API =====
       } else if (method === 'GET' && path === '/api/stats') {
-        response = await doFetch(env.STATS_STORE, 'global', '/stats');
+        response = Response.json(await env.STATS_STORE.getByName(STATS_NAME).stats());
 
       // ===== STATIC FILES (R2) =====
       } else if (method === 'GET' && STATIC_FILES[path]) {
         const object = await env.SITE_BUCKET.get(path.slice(1));
         response = object
           ? new Response(object.body, { headers: { 'Content-Type': STATIC_FILES[path] } })
-          : new Response('Not Found', { status: 404 });
+          : notFound();
 
       // ===== HTML PAGES =====
-      } else if (method === 'GET' && (path === '/' || path === '/index.html' || path === '/chat' || path === '/chat/new' || path.startsWith('/view/') || path.match(/^\/chat\/[^\/]+$/))) {
-        const analyticsToken = env.CF_ANALYTICS_TOKEN || '';
-        let html = HTML_CONTENT;
-        
-        // Generate SEO meta tags based on path
-        const baseUrl = 'https://flashpaper.ravers.workers.dev';
-        const isMainPage = path === '/' || path === '/index.html';
-        const isChatLanding = path === '/chat';
-        const isIndexable = isMainPage || isChatLanding;
-        const canonicalUrl = isChatLanding ? `${baseUrl}/chat` : `${baseUrl}/`;
-        const pageTitle = isChatLanding
-          ? 'Flashpaper Chat - Self-Destructing Encrypted Chat'
-          : 'Flashpaper - Self-Destructing Encrypted Note/Chat';
-        const pageDescription = isChatLanding
-          ? 'Create an end-to-end encrypted, self-destructing chat room. No accounts, no tracking, messages vanish after reading.'
-          : 'Share end-to-end encrypted, self-destructing notes and chats. No accounts, no tracking, content vanishes after reading.';
-        let seoMetaTags = `<link rel="canonical" href="${canonicalUrl}">`;
-        seoMetaTags += `\n    <meta name="description" content="${pageDescription}">`;
-        seoMetaTags += `\n    <title>${pageTitle}</title>`;
-        if (!isIndexable) {
-          seoMetaTags += '\n    <meta name="robots" content="noindex, nofollow">';
-        }
-        html = html.replace('{{SEO_META_TAGS}}', seoMetaTags);
-        
-        if (analyticsToken) {
-          html = html.replace('{{CF_ANALYTICS_TOKEN}}', analyticsToken);
-        } else {
-          html = html.replace(/<!-- Cloudflare Web Analytics -->.*<!-- End Cloudflare Web Analytics -->/s, '');
-        }
-        return new Response(html, { headers: HTML_HEADERS });
-        
+      } else if (method === 'GET' && (path === '/' || path === '/index.html' || path.startsWith('/view/') || /^\/chat(\/[^/]+)?$/.test(path))) {
+        response = new Response(renderPage(path, env.CF_ANALYTICS_TOKEN), { headers: HTML_HEADERS });
+
       } else {
-        response = new Response('Not Found', { status: 404 });
+        response = notFound();
       }
 
-      const newHeaders = new Headers(response.headers);
-      Object.entries(corsHeaders).forEach(([k, v]) => newHeaders.set(k, v));
-      if (path.startsWith('/api/')) newHeaders.set('Cache-Control', 'no-store');
-      
-      return new Response(response.body, {
-        status: response.status,
-        headers: newHeaders,
-      });
-      
+      if (!path.startsWith('/api/')) return response;
+
+      const headers = new Headers(response.headers);
+      Object.entries(CORS_HEADERS).forEach(([k, v]) => headers.set(k, v));
+      headers.set('Cache-Control', 'no-store');
+      return new Response(response.body, { status: response.status, headers });
+
     } catch (error) {
       console.error(JSON.stringify({ message: 'unhandled error', error: error instanceof Error ? error.message : String(error), path }));
-      return new Response(JSON.stringify({ error: 'Internal server error' }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders },
-      });
+      return Response.json({ success: false, error: 'Internal server error' }, { status: 500, headers: CORS_HEADERS });
     }
   },
 };
@@ -190,6 +113,15 @@ const ID = '[a-z0-9]{8,64}';
 const NOTE_ROUTE = new RegExp(`^/api/note/(${ID})$`);
 const CHAT_ROUTE = new RegExp(`^/api/chat/(${ID})$`);
 const CHAT_MESSAGE_ROUTE = new RegExp(`^/api/chat/(${ID})/message$`);
+
+// Single Durable Object instance that holds the daily counters
+const STATS_NAME = 'global';
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
 
 const HTML_HEADERS = {
   'Content-Type': 'text/html; charset=utf-8',
@@ -205,12 +137,53 @@ const STATIC_FILES = {
   '/robots.txt': 'text/plain; charset=utf-8',
 };
 
-function doFetch(binding, name, path, init) {
-  return binding.get(binding.idFromName(name)).fetch('https://do' + path, init);
+const BASE_URL = 'https://flashpaper.ravers.workers.dev';
+
+const PAGE_META = {
+  home: {
+    canonical: `${BASE_URL}/`,
+    title: 'Flashpaper - Self-Destructing Encrypted Note/Chat',
+    description: 'Share end-to-end encrypted, self-destructing notes and chats. No accounts, no tracking, content vanishes after reading.',
+  },
+  chat: {
+    canonical: `${BASE_URL}/chat`,
+    title: 'Flashpaper Chat - Self-Destructing Encrypted Chat',
+    description: 'Create an end-to-end encrypted, self-destructing chat room. No accounts, no tracking, messages vanish after reading.',
+  },
+};
+
+// Only the two landing pages are indexable; note and chat links are not
+function renderPage(path, analyticsToken) {
+  const isChatLanding = path === '/chat';
+  const isIndexable = isChatLanding || path === '/' || path === '/index.html';
+  const meta = isChatLanding ? PAGE_META.chat : PAGE_META.home;
+
+  let seoMetaTags = `<link rel="canonical" href="${meta.canonical}">
+    <meta name="description" content="${meta.description}">
+    <title>${meta.title}</title>`;
+  if (!isIndexable) {
+    seoMetaTags += '\n    <meta name="robots" content="noindex, nofollow">';
+  }
+
+  const html = HTML_CONTENT.replace('{{SEO_META_TAGS}}', seoMetaTags);
+  return analyticsToken
+    ? html.replace('{{CF_ANALYTICS_TOKEN}}', analyticsToken)
+    : html.replace(/<!-- Cloudflare Web Analytics -->.*<!-- End Cloudflare Web Analytics -->/s, '');
 }
 
-function generateId() {
-  return randomHex(16);
+
+// Returns a real Promise for ctx.waitUntil()
+async function recordStat(env, kind) {
+  await env.STATS_STORE.getByName(STATS_NAME).record(kind);
+}
+
+// Durable Object methods return plain objects; an optional status becomes the HTTP status
+function toResponse({ status = 200, ...body }) {
+  return Response.json(body, { status });
+}
+
+function fail(error, status) {
+  return { success: false, error, status };
 }
 
 // For comparing hashed values only (fixed-length strings)
@@ -230,10 +203,6 @@ function randomHex(byteLength) {
   return toHex(crypto.getRandomValues(new Uint8Array(byteLength)));
 }
 
-function generateToken() {
-  return randomHex(24);
-}
-
 async function readJson(request) {
   if (Number(request.headers.get('Content-Length')) > MAX_BODY_BYTES) return null;
   try {
@@ -244,8 +213,12 @@ async function readJson(request) {
   }
 }
 
-function badRequest(error) {
-  return Response.json({ success: false, error }, { status: 400 });
+function jsonError(error, status = 400) {
+  return toResponse(fail(error, status));
+}
+
+function notFound() {
+  return new Response('Not Found', { status: 404 });
 }
 
 function isShortString(value) {
@@ -256,6 +229,12 @@ function isValidCiphertext(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_CIPHERTEXT_LENGTH;
 }
 
+function chatAuthError(token, sessionId) {
+  if (!isShortString(token)) return jsonError('Token required', 401);
+  if (!isShortString(sessionId)) return jsonError('Session ID required', 401);
+  return null;
+}
+
 function ttlMs(ttlSeconds, defaultSeconds) {
   const seconds = Number.isFinite(ttlSeconds) && ttlSeconds > 0
     ? Math.min(ttlSeconds, MAX_TTL_SECONDS)
@@ -263,237 +242,186 @@ function ttlMs(ttlSeconds, defaultSeconds) {
   return seconds * 1000;
 }
 
-// Leaves no trace of the Durable Object once its content is gone
-async function wipeStorage(storage) {
-  await storage.deleteAlarm();
-  await storage.deleteAll();
+// YYYY-MM-DD in UTC
+function utcDate(daysAgo = 0) {
+  return new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10);
 }
 
 async function hashToken(token) {
-  if (!token) return null;
   const hashBuffer = await crypto.subtle.digest('SHA-256', encoder.encode(token));
   return toHex(new Uint8Array(hashBuffer));
 }
 
-// ===== NOTE STORE =====
-export class NoteStore extends DurableObject {
-  constructor(ctx, env) {
-    super(ctx, env);
-    this.sql = ctx.storage.sql;
-  }
+// Reads without creating the table, so looking up an unknown id never writes to storage
+// and leaves nothing behind to clean up
+function firstRow(sql, table, columns) {
+  const exists = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, table).toArray().length > 0;
+  return exists ? sql.exec(`SELECT ${columns} FROM ${table} LIMIT 1`).toArray()[0] : undefined;
+}
 
-  // Created per request because wipeStorage() drops the table
-  ensureTable() {
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS notes (
-        id TEXT PRIMARY KEY,
-        ciphertext TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER
-      )
-    `);
-  }
-
-  async fetch(request) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    this.ensureTable();
-
-    if (path === '/store') {
-      const { id, ciphertext, ttl_seconds } = await request.json();
-
-      const now = Date.now();
-      const expiresAt = now + ttlMs(ttl_seconds, MAX_TTL_SECONDS);
-
-      this.sql.exec(
-        `INSERT INTO notes (id, ciphertext, created_at, expires_at) VALUES (?, ?, ?, ?)`,
-        id, ciphertext, now, expiresAt
-      );
-      await this.ctx.storage.setAlarm(expiresAt);
-
-      return Response.json({ id });
-
-    } else if (path === '/retrieve') {
-      const note = this.sql.exec(`SELECT * FROM notes LIMIT 1`).toArray()[0];
-      await wipeStorage(this.ctx.storage);
-
-      if (!note) {
-        return Response.json({ success: false, error: 'Note not found or already read' });
-      }
-      if (note.expires_at && Date.now() > note.expires_at) {
-        return Response.json({ success: false, error: 'Note has expired' });
-      }
-
-      return Response.json({ success: true, ciphertext: note.ciphertext });
-    }
-
-    return new Response('Not Found', { status: 404 });
-  }
+// Durable Object that holds one item and deletes all of its storage when the item is gone.
+// deleteAll() also removes the alarm (delete_all_deletes_alarm), leaving no trace.
+class EphemeralStore extends DurableObject {
+  sql = this.ctx.storage.sql;
 
   async alarm() {
-    await wipeStorage(this.ctx.storage);
+    await this.ctx.storage.deleteAll();
+  }
+}
+
+// ===== NOTE STORE =====
+const NOTES_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS notes (
+    id TEXT PRIMARY KEY,
+    ciphertext TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER
+  )
+`;
+
+export class NoteStore extends EphemeralStore {
+  async store(id, ciphertext, ttlSeconds) {
+    const now = Date.now();
+    const expiresAt = now + ttlMs(ttlSeconds, MAX_TTL_SECONDS);
+
+    this.sql.exec(NOTES_SCHEMA);
+    this.sql.exec(
+      `INSERT INTO notes (id, ciphertext, created_at, expires_at) VALUES (?, ?, ?, ?)`,
+      id, ciphertext, now, expiresAt
+    );
+    await this.ctx.storage.setAlarm(expiresAt);
+
+    return { success: true, id };
+  }
+
+  async retrieve() {
+    const note = firstRow(this.sql, 'notes', 'ciphertext, expires_at');
+    if (!note) return fail('Note not found or already read');
+
+    await this.ctx.storage.deleteAll();
+
+    if (note.expires_at && Date.now() > note.expires_at) return fail('Note has expired');
+    return { success: true, ciphertext: note.ciphertext };
   }
 }
 
 // ===== CHAT STORE =====
-export class ChatStore extends DurableObject {
-  constructor(ctx, env) {
-    super(ctx, env);
-    this.sql = ctx.storage.sql;
+const CHATS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY,
+    creator_token_hash TEXT NOT NULL,
+    recipient_token_hash TEXT NOT NULL,
+    creator_session_hash TEXT,
+    recipient_session_hash TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    current_message TEXT,
+    current_sender TEXT,
+    message_at INTEGER,
+    message_read INTEGER DEFAULT 0
+  )
+`;
+
+export class ChatStore extends EphemeralStore {
+  async create({ id, creatorToken, recipientToken, creatorSessionId, ttlSeconds, initialMessage }) {
+    const now = Date.now();
+    const expiresAt = now + ttlMs(ttlSeconds, 24 * 60 * 60);
+
+    const [creatorHash, recipientHash, creatorSessionHash] = await Promise.all([
+      hashToken(creatorToken),
+      hashToken(recipientToken),
+      hashToken(creatorSessionId),
+    ]);
+
+    this.sql.exec(CHATS_SCHEMA);
+    this.sql.exec(
+      `INSERT INTO chats (id, creator_token_hash, recipient_token_hash, creator_session_hash, recipient_session_hash, created_at, expires_at, current_message, current_sender, message_at)
+       VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+      id, creatorHash, recipientHash, creatorSessionHash, now, expiresAt,
+      initialMessage || null,
+      initialMessage ? 'creator' : null,
+      initialMessage ? now : null
+    );
+    await this.ctx.storage.setAlarm(expiresAt);
+
+    return { success: true, id, creatorToken, recipientToken, expiresAt };
   }
 
-  // Created per request because wipeStorage() drops the table
-  ensureTable() {
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS chats (
-        id TEXT PRIMARY KEY,
-        creator_token_hash TEXT NOT NULL,
-        recipient_token_hash TEXT NOT NULL,
-        creator_session_hash TEXT,
-        recipient_session_hash TEXT,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL,
-        current_message TEXT,
-        current_sender TEXT,
-        message_at INTEGER,
-        message_read INTEGER DEFAULT 0
-      )
-    `);
-  }
+  async load(token, sessionId) {
+    const auth = await this.#authorize(token, sessionId);
+    if (!auth.chat) return auth;
+    const { chat, role } = auth;
 
-  async fetch(request) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    this.ensureTable();
+    const hasMessage = !!chat.current_message;
+    const isMyMessage = chat.current_sender === role;
+    const isIncoming = hasMessage && !isMyMessage;
 
-    if (path === '/create') {
-      const body = await request.json();
-      const { id, creatorToken, recipientToken, creatorSessionId, ttl_seconds, initialMessage } = body;
-
-      const now = Date.now();
-      const expiresAt = now + ttlMs(ttl_seconds, 24 * 60 * 60);
-
-      const [creatorHash, recipientHash, creatorSessionHash] = await Promise.all([
-        hashToken(creatorToken),
-        hashToken(recipientToken),
-        hashToken(creatorSessionId),
-      ]);
-
-      this.sql.exec(
-        `INSERT INTO chats (id, creator_token_hash, recipient_token_hash, creator_session_hash, recipient_session_hash, created_at, expires_at, current_message, current_sender, message_at)
-         VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
-        id, creatorHash, recipientHash, creatorSessionHash, now, expiresAt,
-        initialMessage || null,
-        initialMessage ? 'creator' : null,
-        initialMessage ? now : null
-      );
-      await this.ctx.storage.setAlarm(expiresAt);
-
-      return Response.json({
-        success: true,
-        id,
-        creatorToken,
-        recipientToken,
-        expiresAt
-      });
-
-    } else if (path === '/get') {
-      const [tokenHash, sessionHash] = await Promise.all([
-        hashToken(url.searchParams.get('token')),
-        hashToken(url.searchParams.get('sessionId')),
-      ]);
-
-      const { chat, role, sessionCol, error } = await this.authorize(tokenHash, sessionHash);
-      if (error) return error;
-
-      // Bind session on first access
-      if (!chat[sessionCol]) {
-        this.sql.exec(`UPDATE chats SET ${sessionCol} = ? WHERE id = ?`, sessionHash, chat.id);
-      }
-
-      const hasMessage = !!chat.current_message;
-      const isMyMessage = chat.current_sender === role;
-
-      if (hasMessage && !isMyMessage && !chat.message_read) {
-        this.sql.exec(`UPDATE chats SET message_read = 1 WHERE id = ?`, chat.id);
-      }
-
-      return Response.json({
-        success: true,
-        role,
-        expiresAt: chat.expires_at,
-        hasMessage,
-        isMyMessage,
-        messageRead: !!chat.message_read,
-        ciphertext: hasMessage ? chat.current_message : null,
-        messageAt: chat.message_at
-      });
-
-    } else if (path === '/message') {
-      const body = await request.json();
-      const [tokenHash, sessionHash] = await Promise.all([
-        hashToken(body.token),
-        hashToken(body.sessionId),
-      ]);
-
-      const { chat, role, error } = await this.authorize(tokenHash, sessionHash);
-      if (error) return error;
-
-      const now = Date.now();
-      this.sql.exec(
-        `UPDATE chats SET current_message = ?, current_sender = ?, message_at = ?, message_read = 0 WHERE id = ?`,
-        body.ciphertext, role, now, chat.id
-      );
-
-      return Response.json({ success: true, messageAt: now });
-
-    } else if (path === '/destroy') {
-      const [tokenHash, sessionHash] = await Promise.all([
-        hashToken(url.searchParams.get('token')),
-        hashToken(url.searchParams.get('sessionId')),
-      ]);
-
-      const { chat, error } = await this.authorize(tokenHash, sessionHash);
-      if (error) return error;
-
-      await wipeStorage(this.ctx.storage);
-
-      return Response.json({ success: true, message: 'Chat destroyed' });
+    if (isIncoming && !chat.message_read) {
+      this.sql.exec(`UPDATE chats SET message_read = 1 WHERE id = ?`, chat.id);
     }
 
-    return new Response('Not Found', { status: 404 });
+    return {
+      success: true,
+      role,
+      expiresAt: chat.expires_at,
+      hasMessage,
+      isMyMessage,
+      messageRead: !!chat.message_read,
+      // The sender never needs their own message back
+      ciphertext: isIncoming ? chat.current_message : null,
+      messageAt: chat.message_at
+    };
   }
 
-  // Returns { chat, role, sessionCol } on success, { error: Response } on failure.
-  // Session check is skipped when sessionHash is null (destroy without sessionId).
-  async authorize(tokenHash, sessionHash) {
-    const chat = this.sql.exec(`SELECT * FROM chats LIMIT 1`).toArray()[0];
-    if (!chat) {
-      await wipeStorage(this.ctx.storage);
-      return { error: Response.json({ success: false, error: 'Chat not found or expired' }) };
-    }
+  async send(token, sessionId, ciphertext) {
+    const auth = await this.#authorize(token, sessionId);
+    if (!auth.chat) return auth;
 
+    const now = Date.now();
+    this.sql.exec(
+      `UPDATE chats SET current_message = ?, current_sender = ?, message_at = ?, message_read = 0 WHERE id = ?`,
+      ciphertext, auth.role, now, auth.chat.id
+    );
+
+    return { success: true, messageAt: now };
+  }
+
+  async destroy(token, sessionId) {
+    const auth = await this.#authorize(token, sessionId);
+    if (!auth.chat) return auth;
+
+    await this.ctx.storage.deleteAll();
+
+    return { success: true, message: 'Chat destroyed' };
+  }
+
+  // Returns { chat, role } on success, or a failure result.
+  // Binds the token to the caller's session on first access and rejects other sessions after that.
+  async #authorize(token, sessionId) {
+    // Hashed before reading the row so the check-and-bind below runs without yielding
+    const [tokenHash, sessionHash] = await Promise.all([hashToken(token), hashToken(sessionId)]);
+
+    const chat = firstRow(this.sql, 'chats', '*');
+    if (!chat) return fail('Chat not found or expired');
     if (Date.now() > chat.expires_at) {
-      await wipeStorage(this.ctx.storage);
-      return { error: Response.json({ success: false, error: 'Chat has expired' }) };
+      await this.ctx.storage.deleteAll();
+      return fail('Chat has expired');
     }
 
     const isCreator = timingSafeEqual(tokenHash, chat.creator_token_hash);
     const isRecipient = timingSafeEqual(tokenHash, chat.recipient_token_hash);
     if (!isCreator && !isRecipient) {
-      return { error: Response.json({ success: false, error: 'Invalid token' }, { status: 401 }) };
+      return fail('Invalid token', 401);
     }
 
     const sessionCol = isCreator ? 'creator_session_hash' : 'recipient_session_hash';
-    if (sessionHash && chat[sessionCol] && !timingSafeEqual(chat[sessionCol], sessionHash)) {
-      return { error: Response.json({ success: false, error: 'Session mismatch - this chat is bound to another browser' }, { status: 403 }) };
+    if (!chat[sessionCol]) {
+      this.sql.exec(`UPDATE chats SET ${sessionCol} = ? WHERE id = ?`, sessionHash, chat.id);
+    } else if (!timingSafeEqual(chat[sessionCol], sessionHash)) {
+      return fail('Session mismatch - this chat is bound to another browser', 403);
     }
 
-    return { chat, role: isCreator ? 'creator' : 'recipient', sessionCol };
-  }
-
-  async alarm() {
-    await wipeStorage(this.ctx.storage);
+    return { chat, role: isCreator ? 'creator' : 'recipient' };
   }
 }
 
@@ -502,67 +430,49 @@ export class StatsStore extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-
-    ctx.blockConcurrencyWhile(async () => {
-      this.sql.exec(`
-        CREATE TABLE IF NOT EXISTS stats (
-          date TEXT PRIMARY KEY,
-          note_count INTEGER NOT NULL DEFAULT 0,
-          chat_count INTEGER NOT NULL DEFAULT 0
-        )
-      `);
-      // Legacy schema migration (note-only 'count' column); no-ops once migrated
-      try { this.sql.exec(`ALTER TABLE stats RENAME COLUMN count TO note_count`); } catch (e) {}
-      try { this.sql.exec(`ALTER TABLE stats ADD COLUMN chat_count INTEGER NOT NULL DEFAULT 0`); } catch (e) {}
-    });
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS stats (
+        date TEXT PRIMARY KEY,
+        note_count INTEGER NOT NULL DEFAULT 0,
+        chat_count INTEGER NOT NULL DEFAULT 0
+      )
+    `);
   }
 
-  async fetch(request) {
-    const url = new URL(request.url);
-    const path = url.pathname;
+  record(kind) {
+    const isNote = kind === 'note';
+    this.sql.exec(`
+      INSERT INTO stats (date, note_count, chat_count) VALUES (?, ?, ?)
+      ON CONFLICT(date) DO UPDATE SET
+        note_count = note_count + excluded.note_count,
+        chat_count = chat_count + excluded.chat_count
+    `, utcDate(), isNote ? 1 : 0, isNote ? 0 : 1);
+  }
 
-    if (request.method === 'POST' && (path === '/record' || path === '/record-chat')) {
-      const isNote = path === '/record';
-      const today = new Date().toISOString().split('T')[0];
-      this.sql.exec(`
-        INSERT INTO stats (date, note_count, chat_count) VALUES (?, ?, ?)
-        ON CONFLICT(date) DO UPDATE SET
-          note_count = note_count + excluded.note_count,
-          chat_count = chat_count + excluded.chat_count
-      `, today, isNote ? 1 : 0, isNote ? 0 : 1);
-      return Response.json({ success: true });
+  stats() {
+    // One row per day, so loading all of them is cheap
+    const rows = this.sql.exec(`SELECT date, note_count, chat_count FROM stats ORDER BY date ASC`).toArray();
+    const periods = { last_24h: utcDate(1), last_7d: utcDate(7), last_30d: utcDate(30), last_365d: utcDate(365), all_time: '' };
 
-    } else if (path === '/stats') {
-      const now = new Date();
-      const daysAgo = n => {
-        const d = new Date(now);
-        d.setDate(d.getDate() - n);
-        return d.toISOString().split('T')[0];
-      };
-      const periods = { last_24h: daysAgo(1), last_7d: daysAgo(7), last_30d: daysAgo(30), last_365d: daysAgo(365), all_time: null };
-
-      const notes = {}, chats = {};
-      for (const [label, since] of Object.entries(periods)) {
-        const row = this.sql.exec(
-          `SELECT COALESCE(SUM(note_count), 0) as notes, COALESCE(SUM(chat_count), 0) as chats FROM stats` + (since ? ` WHERE date >= ?` : ''),
-          ...(since ? [since] : [])
-        ).toArray()[0];
-        notes[label] = Number(row.notes);
-        chats[label] = Number(row.chats);
-      }
-      const dailyStats = this.sql.exec(`SELECT date, note_count, chat_count FROM stats WHERE date >= ? ORDER BY date ASC`, periods.last_30d).toArray();
-
-      return Response.json({
-        notes,
-        chats,
-        daily: dailyStats,
-        generated_at: now.toISOString()
-      });
+    const notes = {}, chats = {};
+    for (const [label, since] of Object.entries(periods)) {
+      const inPeriod = rows.filter(row => row.date >= since);
+      notes[label] = inPeriod.reduce((sum, row) => sum + row.note_count, 0);
+      chats[label] = inPeriod.reduce((sum, row) => sum + row.chat_count, 0);
     }
 
-    return new Response('Not Found', { status: 404 });
+    return {
+      notes,
+      chats,
+      daily: rows.filter(row => row.date >= periods.last_30d),
+      generated_at: new Date().toISOString()
+    };
   }
 }
+
+const ICON_FLAME = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.4 2c.8 3.3-1 5.2-2.7 7C8.1 10.7 6 12.7 6 15.8a6 6 0 0 0 12 0c0-2.2-.9-3.8-2.1-5-.5 1.6-1.4 2.3-2.2 2.4.6-3.4.1-7.4-1.3-11.2z"/></svg>';
+const ICON_COPY = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
+const ICON_SHARE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0L8 7m4-4 4 4M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg>';
 
 // ===== UNIFIED HTML =====
 const HTML_CONTENT = `<!DOCTYPE html>
@@ -1199,11 +1109,9 @@ const HTML_CONTENT = `<!DOCTYPE html>
             .top { padding-top: 28px; }
             .seg { margin-bottom: 32px; }
             .overlay { align-items: center; }
-            .sheet { border-bottom: 1px solid var(--line); border-radius: 24px; padding-bottom: 20px; transform: scale(0.95); }
+            .sheet { border-bottom: 1px solid var(--line); border-radius: 24px; padding: 24px 20px 20px; transform: scale(0.95); }
             .sheet::before { display: none; }
-            .sheet { padding-top: 24px; }
             textarea { min-height: 200px; }
-            .composer textarea { min-height: 44px; }
         }
 
         @media (prefers-reduced-motion: reduce) {
@@ -1215,7 +1123,7 @@ const HTML_CONTENT = `<!DOCTYPE html>
     <div class="app">
         <header class="top">
             <a class="brand" href="/" aria-label="Flashpaper home">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.4 2c.8 3.3-1 5.2-2.7 7C8.1 10.700 6 12.700 6 15.800a6 6 0 0 0 12 0c0-2.200-.9-3.800-2.100-5-.5 1.600-1.400 2.300-2.200 2.400.6-3.400.100-7.400-1.300-11.200z"/></svg>
+                ${ICON_FLAME}
                 <span>FLASHPAPER</span>
             </a>
             <span class="badge"><span class="badge-long">End-to-end encrypted</span><span class="badge-short">E2E encrypted</span></span>
@@ -1258,10 +1166,10 @@ const HTML_CONTENT = `<!DOCTYPE html>
                     <div class="stack">
                         <div class="row">
                             <button type="button" class="btn" onclick="copyText(noteLink)">
-                                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>Copy link
+                                ${ICON_COPY}Copy link
                             </button>
                             <button type="button" class="btn ghost share-btn" onclick="shareUrl(noteLink)">
-                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0L8 7m4-4 4 4M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg>Share
+                                ${ICON_SHARE}Share
                             </button>
                         </div>
                         <button type="button" class="btn quiet" onclick="resetNote()">Write another note</button>
@@ -1282,7 +1190,7 @@ const HTML_CONTENT = `<!DOCTYPE html>
             <!-- NOTE VIEW MODE -->
             <section id="note-view-mode" class="view hidden">
                 <div id="note-gate" class="gate">
-                    <div class="glyph flicker"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.4 2c.8 3.3-1 5.2-2.7 7C8.1 10.700 6 12.700 6 15.800a6 6 0 0 0 12 0c0-2.200-.9-3.800-2.100-5-.5 1.600-1.400 2.300-2.200 2.400.6-3.400.100-7.400-1.300-11.200z"/></svg></div>
+                    <div class="glyph flicker">${ICON_FLAME}</div>
                     <h1 class="headline">Someone sent you a <em>secret note.</em></h1>
                     <p class="lead">You can open it only once. The moment you reveal it, it is destroyed on the server. Make sure you are ready to read it.</p>
                     <div class="cta">
@@ -1291,13 +1199,13 @@ const HTML_CONTENT = `<!DOCTYPE html>
                 </div>
                 <div id="note-display" class="hidden">
                     <div class="burned">
-                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.4 2c.8 3.3-1 5.2-2.7 7C8.1 10.700 6 12.700 6 15.800a6 6 0 0 0 12 0c0-2.200-.9-3.800-2.100-5-.5 1.600-1.400 2.300-2.200 2.400.6-3.400.100-7.400-1.300-11.200z"/></svg>
+                        ${ICON_FLAME}
                         Destroyed on the server. This screen is the only copy.
                     </div>
                     <div id="note-content" class="message"></div>
                     <div class="stack">
-                        <button type="button" class="btn" onclick="copyText(document.getElementById('note-content').textContent)">
-                            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>Copy note
+                        <button type="button" class="btn" onclick="copyText($('note-content').textContent)">
+                            ${ICON_COPY}Copy note
                         </button>
                         <button type="button" class="btn quiet" onclick="window.location.href='/'">Write your own note</button>
                     </div>
@@ -1332,17 +1240,17 @@ const HTML_CONTENT = `<!DOCTYPE html>
                     <div class="result-head"><span class="check">✓</span>Chat created</div>
                     <p class="lead">Step 1: send this invite link to your contact. Step 2: open the chat on this device.</p>
                     <div class="label">Invite link for your contact</div>
-                    <button type="button" class="linkbox" id="chat-share-link" onclick="copyText(shareLink)" aria-label="Copy invite link"></button>
+                    <button type="button" class="linkbox" id="chat-result-link" onclick="copyText(shareLink)" aria-label="Copy invite link"></button>
                     <div class="stack">
                         <div class="row">
                             <button type="button" class="btn ghost" onclick="copyText(shareLink)">
-                                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>Copy invite
+                                ${ICON_COPY}Copy invite
                             </button>
                             <button type="button" class="btn ghost share-btn" onclick="shareUrl(shareLink)">
-                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0L8 7m4-4 4 4M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg>Share
+                                ${ICON_SHARE}Share
                             </button>
                         </div>
-                        <button type="button" class="btn" onclick="goToChat()">Open chat
+                        <button type="button" class="btn" onclick="location.href = creatorLink">Open chat
                             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m0 0-6-6m6 6-6 6"/></svg>
                         </button>
                     </div>
@@ -1378,7 +1286,7 @@ const HTML_CONTENT = `<!DOCTYPE html>
                     <div id="message-display" class="hidden">
                         <div class="meta" id="message-meta"></div>
                         <div class="message" id="message-content"></div>
-                        <button type="button" class="btn quiet" onclick="copyText(document.getElementById('message-content').textContent)">Copy message</button>
+                        <button type="button" class="btn quiet" onclick="copyText($('message-content').textContent)">Copy message</button>
                     </div>
                     <div id="waiting-display" class="empty hidden">
                         <div class="rings"></div>
@@ -1445,13 +1353,10 @@ const HTML_CONTENT = `<!DOCTYPE html>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
     <script>
-        const cryptoApi = window.crypto || window.msCrypto;
         const $ = id => document.getElementById(id);
 
         function randomHex(byteLength) {
-            const array = new Uint8Array(byteLength);
-            cryptoApi.getRandomValues(array);
-            return Array.from(array, b => b.toString(16).padStart(2, '0')).join('');
+            return Array.from(crypto.getRandomValues(new Uint8Array(byteLength)), b => b.toString(16).padStart(2, '0')).join('');
         }
 
         // Session ID management
@@ -1516,24 +1421,26 @@ const HTML_CONTENT = `<!DOCTYPE html>
             return btoa(binary);
         }
 
-        async function generateKey() {
-            return await cryptoApi.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+        function base64ToBytes(base64) {
+            return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+        }
+
+        function generateKey() {
+            return crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
         }
 
         async function exportKey(key) {
-            const exported = await cryptoApi.subtle.exportKey('raw', key);
-            return bytesToBase64(new Uint8Array(exported));
+            return bytesToBase64(new Uint8Array(await crypto.subtle.exportKey('raw', key)));
         }
 
         async function importKey(keyStr) {
-            const keyData = Uint8Array.from(atob(keyStr), c => c.charCodeAt(0));
-            return await cryptoApi.subtle.importKey('raw', keyData, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+            return crypto.subtle.importKey('raw', base64ToBytes(keyStr), { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
         }
 
         async function encrypt(plaintext, key) {
             const data = new TextEncoder().encode(plaintext);
-            const iv = cryptoApi.getRandomValues(new Uint8Array(12));
-            const ciphertext = await cryptoApi.subtle.encrypt({ name: 'AES-GCM', iv }, key, data);
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, data);
             const combined = new Uint8Array(iv.length + ciphertext.byteLength);
             combined.set(iv);
             combined.set(new Uint8Array(ciphertext), iv.length);
@@ -1541,23 +1448,40 @@ const HTML_CONTENT = `<!DOCTYPE html>
         }
 
         async function decrypt(ciphertextB64, key) {
-            const combined = Uint8Array.from(atob(ciphertextB64), c => c.charCodeAt(0));
+            const combined = base64ToBytes(ciphertextB64);
             const iv = combined.slice(0, 12);
             const ciphertext = combined.slice(12);
-            const decrypted = await cryptoApi.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+            const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
             return new TextDecoder().decode(decrypted);
+        }
+
+        // Throws with the server's error message unless the response has success: true
+        async function api(path, method = 'GET', body) {
+            const init = { method };
+            if (body) {
+                init.headers = { 'Content-Type': 'application/json' };
+                init.body = JSON.stringify(body);
+            }
+            const response = await fetch(path, init);
+            const data = await response.json().catch(() => ({}));
+            if (!data.success) throw new Error(data.error || 'Request failed (' + response.status + ')');
+            return data;
         }
 
         // State
         let noteLink = '';
+        let shareLink = '';
+        let creatorLink = '';
         let chatId = '';
         let encryptionKey = null;
-        let encryptionKeyStr = '';
         let userToken = '';
         let sessionId = '';
-        let creatorLink = '';
-        let shareLink = '';
         let autoRefreshInterval = null;
+        let alertCallback = null;
+
+        function chatUrl() {
+            return '/api/chat/' + chatId + '?' + new URLSearchParams({ token: userToken, sessionId });
+        }
 
         function setMode(mode) {
             document.body.dataset.mode = mode;
@@ -1572,6 +1496,14 @@ const HTML_CONTENT = `<!DOCTYPE html>
             $('note-create-mode').classList.toggle('hidden', !isNote);
             $('chat-create-mode').classList.toggle('hidden', isNote);
             history.replaceState(null, '', isNote ? '/' : '/chat');
+        }
+
+        function showResult(kind, link) {
+            $(kind + '-result-link').textContent = link;
+            $(kind + '-form').classList.add('hidden');
+            $('tabs').classList.add('hidden');
+            $(kind + '-result').classList.remove('hidden');
+            window.scrollTo(0, 0);
         }
 
         // Note functions
@@ -1593,27 +1525,14 @@ const HTML_CONTENT = `<!DOCTYPE html>
                 const keyStr = await exportKey(key);
                 const ciphertext = await encrypt(plaintext, key);
 
-                const response = await fetch('/api/note', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ciphertext, ttl_seconds: selectedTtl('note-ttl') })
-                });
-
-                const data = await response.json();
-                if (!response.ok) throw new Error(data.error || 'Failed to create note');
+                const data = await api('/api/note', 'POST', { ciphertext, ttl_seconds: selectedTtl('note-ttl') });
 
                 noteLink = location.origin + '/view/' + data.id + '#' + keyStr;
-
-                $('note-result-link').textContent = noteLink;
                 noteInput.value = '';
                 $('note-count').textContent = '0';
-                $('note-form').classList.add('hidden');
-                $('tabs').classList.add('hidden');
-                $('note-result').classList.remove('hidden');
-                window.scrollTo(0, 0);
+                showResult('note', noteLink);
             } catch (error) {
-                console.error('Error:', error);
-                showAlert('Failed to create note: ' + error.message, 'Something went wrong');
+                showFailure('create note', error);
             } finally {
                 setBusy(createBtn, false);
             }
@@ -1628,22 +1547,16 @@ const HTML_CONTENT = `<!DOCTYPE html>
         }
 
         async function revealNote() {
-            const revealBtn = $('note-reveal-btn');
-            setBusy(revealBtn, true);
+            setBusy($('note-reveal-btn'), true);
 
             try {
-                const hash = location.hash.substring(1);
-                const noteId = location.pathname.split('/view/')[1];
+                // Checked before fetching, because fetching destroys the note
+                const key = await importKey(location.hash.substring(1)).catch(() => {
+                    throw new Error('This link is incomplete. The key after the # sign is missing or damaged, so the note was left unopened.');
+                });
+                const data = await api('/api/note/' + location.pathname.split('/view/')[1]);
 
-                const response = await fetch('/api/note/' + noteId);
-                const data = await response.json();
-
-                if (!data.success) throw new Error(data.error || 'Failed to retrieve note');
-
-                const key = await importKey(hash);
-                const plaintext = await decrypt(data.ciphertext, key);
-
-                $('note-content').textContent = plaintext;
+                $('note-content').textContent = await decrypt(data.ciphertext, key);
                 $('note-gate').classList.add('hidden');
                 $('note-display').classList.remove('hidden');
                 window.scrollTo(0, 0);
@@ -1661,51 +1574,31 @@ const HTML_CONTENT = `<!DOCTYPE html>
             setBusy(createBtn, true);
 
             try {
-                encryptionKey = await generateKey();
-                encryptionKeyStr = await exportKey(encryptionKey);
-                sessionId = randomHex(32);
+                const key = await generateKey();
+                const keyStr = await exportKey(key);
+                const newSessionId = randomHex(32);
 
-                const payload = {
-                    ttl_seconds: selectedTtl('chat-ttl'),
-                    sessionId: sessionId
-                };
+                const payload = { ttl_seconds: selectedTtl('chat-ttl'), sessionId: newSessionId };
                 if (initialMessage) {
-                    payload.ciphertext = await encrypt(initialMessage, encryptionKey);
+                    payload.ciphertext = await encrypt(initialMessage, key);
                 }
 
-                const response = await fetch('/api/chat', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
+                const data = await api('/api/chat', 'POST', payload);
 
-                const data = await response.json();
-                if (!response.ok) throw new Error(data.error || 'Failed to create chat');
+                // The creator's page reads the session back after following creatorLink
+                localStorage.setItem(sessionKey(data.id), newSessionId);
 
-                chatId = data.id;
-                userToken = data.creatorToken;
+                const linkBase = location.origin + '/chat/' + data.id + '#' + keyStr + ':';
+                creatorLink = linkBase + data.creatorToken;
+                shareLink = linkBase + data.recipientToken;
 
-                localStorage.setItem(sessionKey(chatId), sessionId);
-
-                creatorLink = location.origin + '/chat/' + chatId + '#' + encryptionKeyStr + ':' + data.creatorToken;
-                shareLink = location.origin + '/chat/' + chatId + '#' + encryptionKeyStr + ':' + data.recipientToken;
-
-                $('chat-share-link').textContent = shareLink;
                 $('chat-initial-message').value = '';
-                $('chat-form').classList.add('hidden');
-                $('tabs').classList.add('hidden');
-                $('chat-result').classList.remove('hidden');
-                window.scrollTo(0, 0);
+                showResult('chat', shareLink);
             } catch (error) {
-                console.error('Error:', error);
-                showAlert('Failed to create chat: ' + error.message, 'Something went wrong');
+                showFailure('create chat', error);
             } finally {
                 setBusy(createBtn, false);
             }
-        }
-
-        function goToChat() {
-            window.location.href = creatorLink;
         }
 
         function setStatus(text, dotClass) {
@@ -1715,15 +1608,10 @@ const HTML_CONTENT = `<!DOCTYPE html>
 
         async function loadChat() {
             try {
-                if (!encryptionKey) {
-                    encryptionKey = await importKey(encryptionKeyStr);
-                }
-
-                const response = await fetch('/api/chat/' + chatId + '?token=' + encodeURIComponent(userToken) + '&sessionId=' + encodeURIComponent(sessionId));
+                const response = await fetch(chatUrl());
                 const data = await response.json();
 
                 if (!data.success) {
-                    stopAutoRefresh();
                     showError(data.error || 'Chat not found');
                     return;
                 }
@@ -1780,9 +1668,12 @@ const HTML_CONTENT = `<!DOCTYPE html>
             }
         }
 
+        // Hidden tabs skip polling; the visibilitychange handler catches up when the tab returns
         function startAutoRefresh() {
             if (autoRefreshInterval) return;
-            autoRefreshInterval = setInterval(loadChat, 10000);
+            autoRefreshInterval = setInterval(() => {
+                if (!document.hidden) loadChat();
+            }, 10000);
         }
 
         function stopAutoRefresh() {
@@ -1807,30 +1698,20 @@ const HTML_CONTENT = `<!DOCTYPE html>
 
             try {
                 const ciphertext = await encrypt(plaintext, encryptionKey);
-
-                const response = await fetch('/api/chat/' + chatId + '/message', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ token: userToken, sessionId: sessionId, ciphertext })
-                });
-
-                const data = await response.json();
-
-                if (!data.success) throw new Error(data.error || 'Failed to send message');
+                await api('/api/chat/' + chatId + '/message', 'POST', { token: userToken, sessionId, ciphertext });
 
                 replyInput.value = '';
                 autoGrow(replyInput);
                 await loadChat();
             } catch (error) {
-                console.error('Error:', error);
-                showAlert('Failed to send message: ' + error.message, 'Something went wrong');
+                showFailure('send message', error);
             } finally {
                 sendBtn.disabled = false;
             }
         }
 
         // Custom sheets instead of confirm()/alert(), which in-app browsers block
-        function showModal() {
+        function destroyChat() {
             $('modal-overlay').classList.add('show');
         }
 
@@ -1839,55 +1720,47 @@ const HTML_CONTENT = `<!DOCTYPE html>
             $('modal-overlay').classList.remove('show');
         }
 
-        function showAlert(message, title = 'Notice', callback = null) {
+        function showAlert(message, title = 'Something went wrong', callback = null) {
             $('alert-title').textContent = title;
             $('alert-message').textContent = message;
-            window.alertCallback = callback;
+            alertCallback = callback;
             $('alert-overlay').classList.add('show');
         }
 
         function closeAlert(event) {
             if (event && event.target !== event.currentTarget) return;
             $('alert-overlay').classList.remove('show');
-            if (window.alertCallback) {
-                window.alertCallback();
-                window.alertCallback = null;
+            if (alertCallback) {
+                alertCallback();
+                alertCallback = null;
             }
         }
 
-        function destroyChat() {
-            showModal();
+        function showFailure(action, error) {
+            console.error('Error:', error);
+            showAlert('Failed to ' + action + ': ' + error.message);
         }
 
         async function confirmDestroyChat() {
             closeModal();
 
             try {
-                const response = await fetch('/api/chat/' + chatId + '?token=' + encodeURIComponent(userToken) + '&sessionId=' + encodeURIComponent(sessionId), {
-                    method: 'DELETE'
-                });
-
-                const data = await response.json();
-
-                if (!data.success) throw new Error(data.error || 'Failed to destroy chat');
+                await api(chatUrl(), 'DELETE');
 
                 stopAutoRefresh();
                 clearSessionId(chatId);
 
-                showAlert('The chat and its last message are gone for good.', 'Chat destroyed', function() {
+                showAlert('The chat and its last message are gone for good.', 'Chat destroyed', () => {
                     window.location.href = '/chat';
                 });
             } catch (error) {
-                console.error('Error:', error);
-                showAlert('Failed to destroy chat: ' + error.message, 'Something went wrong');
+                showFailure('destroy chat', error);
             }
         }
 
         function showMode(id) {
             $('tabs').classList.add('hidden');
-            ['note-create-mode', 'note-view-mode', 'chat-create-mode', 'chat-session-mode', 'error-mode']
-                .forEach(m => $(m).classList.add('hidden'));
-            $(id).classList.remove('hidden');
+            document.querySelectorAll('main > .view').forEach(view => view.classList.toggle('hidden', view.id !== id));
         }
 
         function showError(message) {
@@ -1940,11 +1813,13 @@ const HTML_CONTENT = `<!DOCTYPE html>
                 } else if (parts.length !== 2) {
                     showError('This chat link is not valid.');
                 } else {
-                    encryptionKeyStr = parts[0];
                     userToken = parts[1];
                     sessionId = getOrCreateSessionId(chatId);
-                    loadChat();
-                    startAutoRefresh();
+                    importKey(parts[0]).then(key => {
+                        encryptionKey = key;
+                        loadChat();
+                        startAutoRefresh();
+                    }, () => showError('This chat link is not valid.'));
                 }
             } else {
                 switchTab('note');

@@ -47,10 +47,11 @@
             display: flex;
             align-items: center;
             gap: 0.5rem;
+            color: var(--c);
         }
         
-        .section-title.notes { color: var(--accent); }
-        .section-title.chats { color: var(--accent-chat); }
+        .notes { --c: var(--accent); }
+        .chats { --c: var(--accent-chat); }
         
         .stats-section { margin-bottom: 2rem; }
         
@@ -70,19 +71,15 @@
             transition: transform 0.2s, border-color 0.2s;
         }
         
-        .stat-card:hover { transform: translateY(-2px); }
-        .stat-card.notes:hover { border-color: var(--accent); }
-        .stat-card.chats:hover { border-color: var(--accent-chat); }
+        .stat-card:hover { transform: translateY(-2px); border-color: var(--c); }
         
         .stat-value {
             font-size: 1.8rem;
             font-weight: 600;
             line-height: 1;
             margin-bottom: 0.25rem;
+            color: var(--c);
         }
-        
-        .stat-value.notes { color: var(--accent); }
-        .stat-value.chats { color: var(--accent-chat); }
         
         .stat-label {
             color: var(--text-secondary);
@@ -125,27 +122,16 @@
             width: 100%;
             display: flex;
             flex-direction: column-reverse;
+            border-radius: 3px 3px 0 0;
+            overflow: hidden;
         }
         
         .bar {
             width: 100%;
             min-height: 0;
+            background: var(--c);
             transition: height 0.3s ease;
         }
-        
-        .bar.notes {
-            background: var(--accent);
-            border-radius: 3px 3px 0 0;
-        }
-        
-        .bar.chats {
-            background: var(--accent-chat);
-            border-radius: 3px 3px 0 0;
-        }
-        
-        .bar-stack .bar.notes { border-radius: 0; }
-        .bar-stack .bar.chats { border-radius: 3px 3px 0 0; }
-        .bar-stack .bar.notes:first-child { border-radius: 0 0 3px 3px; }
         
         .bar-label {
             font-size: 0.6rem;
@@ -182,10 +168,8 @@
             width: 12px;
             height: 12px;
             border-radius: 2px;
+            background: var(--c);
         }
-        
-        .legend-color.notes { background: var(--accent); }
-        .legend-color.chats { background: var(--accent-chat); }
         
         .meta {
             text-align: center;
@@ -268,8 +252,6 @@
         
         @media (max-width: 700px) {
             .stats-grid { grid-template-columns: repeat(3, 1fr); }
-            .stats-grid .stat-card:nth-child(4),
-            .stats-grid .stat-card:nth-child(5) { grid-column: span 1; }
             .stat-value { font-size: 1.4rem; }
             .bar-label { display: none; }
         }
@@ -306,11 +288,9 @@
     <script>
         const API_URL = 'https://flashpaper.ravers.workers.dev/api/stats';
         
-        function formatNumber(num) {
-            if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
-            if (num >= 1000) return (num / 1000).toFixed(1) + 'K';
-            return num.toString();
-        }
+        const PERIODS = [['last_24h', '24 Hours'], ['last_7d', '7 Days'], ['last_30d', '30 Days'], ['last_365d', '1 Year'], ['all_time', 'All Time']];
+
+        const formatNumber = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format;
         
         function formatDate(dateStr) {
             const date = new Date(dateStr + 'T00:00:00');
@@ -324,18 +304,13 @@
                 const response = await fetch(API_URL);
                 if (!response.ok) throw new Error('Failed to fetch stats');
                 
-                const data = await response.json();
-                if (data.error) throw new Error(data.error);
-                renderStats(data);
+                renderStats(await response.json());
                 
             } catch (error) {
                 console.error('Error:', error);
                 content.innerHTML = `
                     <div class="error">
                         <p>⚠️ Failed to load statistics</p>
-                        <p style="margin-top: 0.5rem; font-size: 0.85rem; color: var(--text-secondary);">
-                            ${error.message}
-                        </p>
                         <button class="refresh-btn" onclick="loadStats()" style="margin-top: 1rem;">
                             Try Again
                         </button>
@@ -344,22 +319,34 @@
             }
         }
         
+        function statsSection(kind, title, counts) {
+            const cards = PERIODS.map(([key, label]) => `
+                <div class="stat-card">
+                    <div class="stat-value">${formatNumber(counts[key])}</div>
+                    <div class="stat-label">${label}</div>
+                </div>
+            `).join('');
+            return `
+                <div class="stats-section ${kind}">
+                    <div class="section-title">${title}</div>
+                    <div class="stats-grid">${cards}</div>
+                </div>
+            `;
+        }
+        
         function renderStats(data) {
             const content = document.getElementById('content');
             const generatedAt = new Date(data.generated_at).toLocaleString();
             
-            const notes = data.notes;
-            const chats = data.chats;
-
-            const totalAllTime = notes.all_time + chats.all_time;
+            const totalAllTime = data.notes.all_time + data.chats.all_time;
 
             // Calculate max for chart scaling
-            const maxDaily = Math.max(...data.daily.map(d => (d.note_count || 0) + (d.chat_count || 0)), 1);
+            const maxDaily = Math.max(...data.daily.map(d => d.note_count + d.chat_count), 1);
 
             // Generate stacked chart bars
             const chartBars = data.daily.map(day => {
-                const noteCount = day.note_count || 0;
-                const chatCount = day.chat_count || 0;
+                const noteCount = day.note_count;
+                const chatCount = day.chat_count;
                 const total = noteCount + chatCount;
                 const noteHeight = (noteCount / maxDaily) * 140;
                 const chatHeight = (chatCount / maxDaily) * 140;
@@ -382,57 +369,8 @@
                     <div class="total-label">Total Messages Created (All Time)</div>
                 </div>
                 
-                <div class="stats-section">
-                    <div class="section-title notes">📝 Notes</div>
-                    <div class="stats-grid">
-                        <div class="stat-card notes">
-                            <div class="stat-value notes">${formatNumber(notes.last_24h)}</div>
-                            <div class="stat-label">24 Hours</div>
-                        </div>
-                        <div class="stat-card notes">
-                            <div class="stat-value notes">${formatNumber(notes.last_7d)}</div>
-                            <div class="stat-label">7 Days</div>
-                        </div>
-                        <div class="stat-card notes">
-                            <div class="stat-value notes">${formatNumber(notes.last_30d)}</div>
-                            <div class="stat-label">30 Days</div>
-                        </div>
-                        <div class="stat-card notes">
-                            <div class="stat-value notes">${formatNumber(notes.last_365d)}</div>
-                            <div class="stat-label">1 Year</div>
-                        </div>
-                        <div class="stat-card notes">
-                            <div class="stat-value notes">${formatNumber(notes.all_time)}</div>
-                            <div class="stat-label">All Time</div>
-                        </div>
-                    </div>
-                </div>
-                
-                <div class="stats-section">
-                    <div class="section-title chats">💬 Chats</div>
-                    <div class="stats-grid">
-                        <div class="stat-card chats">
-                            <div class="stat-value chats">${formatNumber(chats.last_24h)}</div>
-                            <div class="stat-label">24 Hours</div>
-                        </div>
-                        <div class="stat-card chats">
-                            <div class="stat-value chats">${formatNumber(chats.last_7d)}</div>
-                            <div class="stat-label">7 Days</div>
-                        </div>
-                        <div class="stat-card chats">
-                            <div class="stat-value chats">${formatNumber(chats.last_30d)}</div>
-                            <div class="stat-label">30 Days</div>
-                        </div>
-                        <div class="stat-card chats">
-                            <div class="stat-value chats">${formatNumber(chats.last_365d)}</div>
-                            <div class="stat-label">1 Year</div>
-                        </div>
-                        <div class="stat-card chats">
-                            <div class="stat-value chats">${formatNumber(chats.all_time)}</div>
-                            <div class="stat-label">All Time</div>
-                        </div>
-                    </div>
-                </div>
+                ${statsSection('notes', '📝 Notes', data.notes)}
+                ${statsSection('chats', '💬 Chats', data.chats)}
                 
                 <div class="chart-container">
                     <div class="chart-title">📈 Daily Activity (Last 30 Days)</div>
@@ -440,12 +378,12 @@
                         ${chartBars || '<p style="color: var(--text-secondary); text-align: center; width: 100%;">No data yet</p>'}
                     </div>
                     <div class="legend">
-                        <div class="legend-item">
-                            <div class="legend-color notes"></div>
+                        <div class="legend-item notes">
+                            <div class="legend-color"></div>
                             <span>Notes</span>
                         </div>
-                        <div class="legend-item">
-                            <div class="legend-color chats"></div>
+                        <div class="legend-item chats">
+                            <div class="legend-color"></div>
                             <span>Chats</span>
                         </div>
                     </div>
@@ -463,8 +401,10 @@
         // Load stats on page load
         loadStats();
         
-        // Auto-refresh every 60 seconds
-        setInterval(loadStats, 60000);
+        // Auto-refresh every 60 seconds while the tab is visible
+        setInterval(() => {
+            if (!document.hidden) loadStats();
+        }, 60000);
     </script>
 </body>
 </html>
