@@ -1074,7 +1074,8 @@ const HTML_CONTENT = `<!DOCTYPE html>
             transition: opacity 0.2s, visibility 0.2s;
         }
 
-        .overlay.show { opacity: 1; visibility: visible; }
+        /* Visible at once, not after a transition step, so that focus() works on opening */
+        .overlay.show { opacity: 1; visibility: visible; transition: opacity 0.2s; }
 
         .sheet {
             width: 100%;
@@ -1136,7 +1137,7 @@ const HTML_CONTENT = `<!DOCTYPE html>
         }
 
         @media (prefers-reduced-motion: reduce) {
-            *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+            *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
         }
     </style>
 </head>
@@ -1738,25 +1739,41 @@ const HTML_CONTENT = `<!DOCTYPE html>
         }
 
         // Custom sheets instead of confirm()/alert(), which in-app browsers block
+        let focusBeforeSheet = null;
+
+        function openSheet(id) {
+            focusBeforeSheet = document.activeElement;
+            document.querySelector('.app').inert = true;
+            $(id).classList.add('show');
+            // The last button is the safe choice: Cancel or OK
+            [...$(id).querySelectorAll('button')].pop().focus();
+        }
+
+        function closeSheet(id) {
+            $(id).classList.remove('show');
+            document.querySelector('.app').inert = false;
+            if (focusBeforeSheet) focusBeforeSheet.focus();
+        }
+
         function destroyChat() {
-            $('modal-overlay').classList.add('show');
+            openSheet('modal-overlay');
         }
 
         function closeModal(event) {
             if (event && event.target !== event.currentTarget) return;
-            $('modal-overlay').classList.remove('show');
+            closeSheet('modal-overlay');
         }
 
         function showAlert(message, title = 'Something went wrong', callback = null) {
             $('alert-title').textContent = title;
             $('alert-message').textContent = message;
             alertCallback = callback;
-            $('alert-overlay').classList.add('show');
+            openSheet('alert-overlay');
         }
 
         function closeAlert(event) {
             if (event && event.target !== event.currentTarget) return;
-            $('alert-overlay').classList.remove('show');
+            closeSheet('alert-overlay');
             if (alertCallback) {
                 alertCallback();
                 alertCallback = null;
@@ -1819,6 +1836,12 @@ const HTML_CONTENT = `<!DOCTYPE html>
             submitOnModEnter('note-input', createNote);
             submitOnModEnter('chat-initial-message', createChat);
             submitOnModEnter('reply-input', sendMessage);
+
+            document.addEventListener('keydown', event => {
+                if (event.key !== 'Escape') return;
+                if ($('modal-overlay').classList.contains('show')) closeModal();
+                if ($('alert-overlay').classList.contains('show')) closeAlert();
+            });
 
             document.addEventListener('visibilitychange', () => {
                 if (!document.hidden && autoRefreshInterval) loadChat();
