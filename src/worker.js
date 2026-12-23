@@ -6,7 +6,8 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
-    const method = request.method;
+    // HEAD works like GET for pages and files, but not under /api/, where a GET can destroy data
+    const method = request.method === 'HEAD' && !path.startsWith('/api/') ? 'GET' : request.method;
 
     if (method === 'OPTIONS') {
       return new Response(null, { headers: CORS_HEADERS });
