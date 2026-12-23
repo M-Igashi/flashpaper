@@ -33,6 +33,7 @@ npx wrangler deploy
 - AES-256-GCM encryption happens in your browser
 - Encryption keys stay in the URL fragment (`#...`) which is never sent to servers
 - Content auto-expires (1 hour / 24 hours / 7 days)
+- After deletion, Cloudflare's [point-in-time recovery](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api) may let the operator restore the ciphertext for up to 30 days, but it cannot be decrypted without the key in the link
 - Chat sessions are locked to the first browser that opens each link
 
 ## Technical Details
