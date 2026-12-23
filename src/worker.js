@@ -1609,9 +1609,12 @@ const HTML_CONTENT = `<!DOCTYPE html>
         async function loadChat() {
             try {
                 const response = await fetch(chatUrl());
+                if (response.status >= 500) throw new Error('Server error ' + response.status);
                 const data = await response.json();
 
                 if (!data.success) {
+                    // The chat is gone, so leave no record of it here. With a bad token it may still exist.
+                    if (response.status !== 401) clearSessionId(chatId);
                     showError(data.error || 'Chat not found');
                     return;
                 }
@@ -1636,7 +1639,8 @@ const HTML_CONTENT = `<!DOCTYPE html>
                         : 'Sent. Waiting for a reply…';
                 } else {
                     setStatus('New message');
-                    $('message-content').textContent = await decrypt(data.ciphertext, encryptionKey);
+                    $('message-content').textContent = await decrypt(data.ciphertext, encryptionKey)
+                        .catch(() => 'This message could not be decrypted. The key in your link is damaged.');
                     const time = new Date(data.messageAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
                     $('message-meta').textContent = 'Received · ' + time;
                 }
