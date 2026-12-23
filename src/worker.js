@@ -260,7 +260,7 @@ function firstRow(sql, table, columns) {
 }
 
 // Durable Object that holds one item and deletes all of its storage when the item is gone.
-// deleteAll() also removes the alarm (delete_all_deletes_alarm), leaving no trace.
+// deleteAll() also removes the alarm (compatibility date 2026-02-24 or later).
 class EphemeralStore extends DurableObject {
   sql = this.ctx.storage.sql;
 
