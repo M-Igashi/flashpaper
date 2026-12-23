@@ -296,11 +296,11 @@ export class NoteStore extends EphemeralStore {
 
   async retrieve() {
     const note = firstRow(this.sql, 'notes', 'ciphertext, expires_at');
-    if (!note) return fail('Note not found or already read');
+    if (!note) return fail('Note not found or already read', 404);
 
     await this.ctx.storage.deleteAll();
 
-    if (note.expires_at && Date.now() > note.expires_at) return fail('Note has expired');
+    if (note.expires_at && Date.now() > note.expires_at) return fail('Note has expired', 404);
     return { success: true, ciphertext: note.ciphertext };
   }
 }
@@ -402,10 +402,10 @@ export class ChatStore extends EphemeralStore {
     const [tokenHash, sessionHash] = await Promise.all([hashToken(token), hashToken(sessionId)]);
 
     const chat = firstRow(this.sql, 'chats', '*');
-    if (!chat) return fail('Chat not found or expired');
+    if (!chat) return fail('Chat not found or expired', 404);
     if (Date.now() > chat.expires_at) {
       await this.ctx.storage.deleteAll();
-      return fail('Chat has expired');
+      return fail('Chat has expired', 404);
     }
 
     const isCreator = timingSafeEqual(tokenHash, chat.creator_token_hash);
