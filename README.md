@@ -59,6 +59,8 @@ npx wrangler deploy
 <details>
 <summary>API Reference</summary>
 
+Errors return `{ success: false, error: string }` with a matching status code. Notes and chats that do not exist, have been read or destroyed, or have expired return `404`.
+
 ### Notes
 
 ```
@@ -67,7 +69,7 @@ POST /api/note
   Returns: { id: string }
 
 GET /api/note/:id
-  Returns: { ciphertext?: string, error?: string }
+  Returns: { ciphertext: string }
 ```
 
 ### Chat
