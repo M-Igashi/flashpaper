@@ -18,9 +18,9 @@ export default {
 
       // ===== NOTE API =====
       if (method === 'POST' && path === '/api/note') {
-        const body = await readJson(request);
-        if (!body) {
-          response = jsonError('Invalid JSON body');
+        const { body, error } = await readJson(request);
+        if (error) {
+          response = error;
         } else if (!isValidCiphertext(body.ciphertext)) {
           response = jsonError('Invalid ciphertext');
         } else {
@@ -34,9 +34,9 @@ export default {
 
       // ===== CHAT API =====
       } else if (method === 'POST' && path === '/api/chat') {
-        const body = await readJson(request);
-        if (!body) {
-          response = jsonError('Invalid JSON body');
+        const { body, error } = await readJson(request);
+        if (error) {
+          response = error;
         } else if (!isShortString(body.sessionId)) {
           response = jsonError('Invalid session ID');
         } else if (body.ciphertext != null && !isValidCiphertext(body.ciphertext)) {
@@ -62,9 +62,9 @@ export default {
           || toResponse(await (method === 'GET' ? chat.load(token, sessionId) : chat.destroy(token, sessionId)));
 
       } else if (method === 'POST' && (match = path.match(CHAT_MESSAGE_ROUTE))) {
-        const body = await readJson(request);
-        if (!body) {
-          response = jsonError('Invalid JSON body');
+        const { body, error } = await readJson(request);
+        if (error) {
+          response = error;
         } else if (!isValidCiphertext(body.ciphertext)) {
           response = jsonError('Invalid ciphertext');
         } else {
@@ -212,14 +212,20 @@ function randomHex(byteLength) {
   return toHex(crypto.getRandomValues(new Uint8Array(byteLength)));
 }
 
+// Returns { body } or { error }. Counts bytes while reading, because chunked requests have no Content-Length.
 async function readJson(request) {
-  if (Number(request.headers.get('Content-Length')) > MAX_BODY_BYTES) return null;
-  try {
-    const body = await request.json();
-    return body && typeof body === 'object' ? body : null;
-  } catch {
-    return null;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request.body ?? []) {
+    size += chunk.byteLength;
+    if (size > MAX_BODY_BYTES) return { error: jsonError('Message is too long', 413) };
+    chunks.push(chunk);
   }
+  try {
+    const body = JSON.parse(await new Blob(chunks).text());
+    if (body && typeof body === 'object') return { body };
+  } catch {}
+  return { error: jsonError('Invalid JSON body') };
 }
 
 function jsonError(error, status = 400) {
