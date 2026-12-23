@@ -376,11 +376,16 @@ export class ChatStore extends EphemeralStore {
   async send(token, sessionId, ciphertext) {
     const auth = await this.#authorize(token, sessionId);
     if (!auth.chat) return auth;
+    const { chat, role } = auth;
+
+    if (chat.current_message && chat.current_sender !== role && !chat.message_read) {
+      return fail('A new message arrived before yours was sent. Read it first, then send yours again.', 409);
+    }
 
     const now = Date.now();
     this.sql.exec(
       `UPDATE chats SET current_message = ?, current_sender = ?, message_at = ?, message_read = 0 WHERE id = ?`,
-      ciphertext, auth.role, now, auth.chat.id
+      ciphertext, role, now, chat.id
     );
 
     return { success: true, messageAt: now };
@@ -1705,6 +1710,8 @@ const HTML_CONTENT = `<!DOCTYPE html>
                 await loadChat();
             } catch (error) {
                 showFailure('send message', error);
+                // The typed text stays in place; an unread message that blocked the send appears above it
+                await loadChat();
             } finally {
                 sendBtn.disabled = false;
             }
