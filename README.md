@@ -52,7 +52,7 @@ npx wrangler deploy
 
 **What is never logged:**
 - Client IP addresses — the Worker does not read them, and Cloudflare's Workers Logs (observability) is disabled, so request metadata and headers (including client IP) are not captured or retained
-- Cloudflare Web Analytics is cookieless and does not use client IP or fingerprinting
+- Cloudflare Web Analytics is cookieless and does not use client IP or fingerprinting. It loads only on the landing pages, never on note or chat links
 
 </details>
 

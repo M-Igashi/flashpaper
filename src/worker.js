@@ -85,7 +85,7 @@ export default {
 
       // ===== HTML PAGES =====
       } else if (method === 'GET' && (path === '/' || path === '/index.html' || path.startsWith('/view/') || /^\/chat(\/[^/]+)?$/.test(path))) {
-        response = new Response(renderPage(path, env.CF_ANALYTICS_TOKEN), { headers: HTML_HEADERS });
+        response = renderPage(path, env.CF_ANALYTICS_TOKEN);
 
       } else {
         response = notFound();
@@ -123,9 +123,13 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type',
 };
 
+const CSP = "default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CSP_WITH_ANALYTICS = CSP
+  .replace("script-src 'unsafe-inline'", '$& https://static.cloudflareinsights.com')
+  .replace("connect-src 'self'", '$& https://cloudflareinsights.com');
+
 const HTML_HEADERS = {
   'Content-Type': 'text/html; charset=utf-8',
-  'Content-Security-Policy': "default-src 'none'; img-src data:; script-src 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'unsafe-inline'; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -152,7 +156,8 @@ const PAGE_META = {
   },
 };
 
-// Only the two landing pages are indexable; note and chat links are not
+// Only the two landing pages are indexable and load analytics. Note and chat links have the
+// decryption key in the URL fragment, so no third-party script may run there.
 function renderPage(path, analyticsToken) {
   const isChatLanding = path === '/chat';
   const isIndexable = isChatLanding || path === '/' || path === '/index.html';
@@ -166,9 +171,13 @@ function renderPage(path, analyticsToken) {
   }
 
   const html = HTML_CONTENT.replace('{{SEO_META_TAGS}}', seoMetaTags);
-  return analyticsToken
-    ? html.replace('{{CF_ANALYTICS_TOKEN}}', analyticsToken)
-    : html.replace(/<!-- Cloudflare Web Analytics -->.*<!-- End Cloudflare Web Analytics -->/s, '');
+  const withAnalytics = analyticsToken && isIndexable;
+  return new Response(
+    withAnalytics
+      ? html.replace('{{CF_ANALYTICS_TOKEN}}', analyticsToken)
+      : html.replace(/<!-- Cloudflare Web Analytics -->.*<!-- End Cloudflare Web Analytics -->/s, ''),
+    { headers: { ...HTML_HEADERS, 'Content-Security-Policy': withAnalytics ? CSP_WITH_ANALYTICS : CSP } }
+  );
 }
 
 
