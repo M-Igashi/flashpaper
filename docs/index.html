@@ -138,9 +138,7 @@
             color: var(--text-secondary);
             margin-top: 0.4rem;
             white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            max-width: 100%;
+            min-height: 1.5em;
         }
         
         .bar-value {
@@ -334,17 +332,27 @@
             `;
         }
         
+        // The API returns only days with activity
+        function fillMissingDays(daily) {
+            const byDate = new Map(daily.map(day => [day.date, day]));
+            return Array.from({ length: 30 }, (_, i) => {
+                const date = new Date(Date.now() - (29 - i) * 86400000).toISOString().slice(0, 10);
+                return byDate.get(date) || { date, note_count: 0, chat_count: 0 };
+            });
+        }
+        
         function renderStats(data) {
             const content = document.getElementById('content');
             const generatedAt = new Date(data.generated_at).toLocaleString();
             
+            const daily = fillMissingDays(data.daily);
             const totalAllTime = data.notes.all_time + data.chats.all_time;
 
             // Calculate max for chart scaling
-            const maxDaily = Math.max(...data.daily.map(d => d.note_count + d.chat_count), 1);
+            const maxDaily = Math.max(...daily.map(d => d.note_count + d.chat_count), 1);
 
             // Generate stacked chart bars
-            const chartBars = data.daily.map(day => {
+            const chartBars = daily.map((day, i) => {
                 const noteCount = day.note_count;
                 const chatCount = day.chat_count;
                 const total = noteCount + chatCount;
@@ -353,12 +361,12 @@
                 
                 return `
                     <div class="bar-container">
-                        <div class="bar-value">${total}</div>
+                        <div class="bar-value">${total || ''}</div>
                         <div class="bar-stack" style="height: ${Math.max(noteHeight + chatHeight, 2)}px">
                             ${chatCount > 0 ? `<div class="bar chats" style="height: ${chatHeight}px"></div>` : ''}
                             ${noteCount > 0 ? `<div class="bar notes" style="height: ${noteHeight}px"></div>` : ''}
                         </div>
-                        <div class="bar-label">${formatDate(day.date)}</div>
+                        <div class="bar-label">${(29 - i) % 5 === 0 ? formatDate(day.date) : ''}</div>
                     </div>
                 `;
             }).join('');
@@ -375,7 +383,7 @@
                 <div class="chart-container">
                     <div class="chart-title">📈 Daily Activity (Last 30 Days)</div>
                     <div class="chart">
-                        ${chartBars || '<p style="color: var(--text-secondary); text-align: center; width: 100%;">No data yet</p>'}
+                        ${chartBars}
                     </div>
                     <div class="legend">
                         <div class="legend-item notes">
